@@ -1,0 +1,31 @@
+[package]
+name = "p2p-punch"
+version = "0.1.0"
+edition = "2021"
+description = "P2P UDP hole punching tool with virtual LAN and TUI"
+
+[[bin]]
+name = "p2p-punch"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+ratatui = "0.28"
+crossterm = "0.28"
+serde = { version = "1", features = ["derive"] }
+bincode = "1"
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+chrono = "0.4"
+tun = "0.6"
+pnet = "0.35"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+
+[dev-dependencies]
+portpicker = "0.1"

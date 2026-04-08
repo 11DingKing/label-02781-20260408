@@ -1,0 +1,27 @@
+# Rust / Backend
+backend/target/
+backend/Cargo.lock
+**/*.rs.bk
+**/*.pdb
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Docker
+docker-compose.override.yml
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Logs
+*.log
+
+# Environment
+.env
+.env.local

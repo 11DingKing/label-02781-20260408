@@ -1,0 +1,14 @@
+services:
+  p2p-punch-server:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: p2p-punch-server
+    ports:
+      - "9900:9900/udp"
+    command: ["server", "--port", "9900", "--no-tui", "--demo"]
+    restart: unless-stopped
+    environment:
+      - RUST_LOG=info
+    labels:
+      - "project=label-02781"
