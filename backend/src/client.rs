@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
-use tokio::time::{interval, Duration};
+use tokio::time::{interval, timeout, Duration};
 
 #[derive(Debug, Clone)]
 pub struct RemotePeer {
@@ -56,9 +56,7 @@ pub struct ClientState {
     pub relay_rate_limited: bool,
     pub relay_dropped_bytes: u64,
     pub nat_type: NatType,
-    /// Observed public address from primary socket (set during NAT detection)
     pub primary_observed_addr: Option<String>,
-    /// Observed public address from secondary socket (set during NAT detection)
     pub secondary_observed_addr: Option<String>,
 }
 
@@ -105,6 +103,71 @@ impl ClientState {
 
 pub type SharedClientState = Arc<Mutex<ClientState>>;
 
+pub async fn retry_with_timeout<F, Fut, T, E>(
+    max_attempts: u32,
+    timeout_ms: u64,
+    mut f: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let mut last_error = None;
+
+    for _ in 0..max_attempts {
+        match timeout(Duration::from_millis(timeout_ms), f()).await {
+            Ok(Ok(result)) => return Ok(result),
+            Ok(Err(e)) => last_error = Some(e),
+            Err(_) => continue,
+        }
+    }
+
+    Err(last_error.unwrap())
+}
+
+pub async fn retry_with_interval<F, Fut, T>(
+    max_attempts: u32,
+    interval_ms: u64,
+    mut f: F,
+) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    for attempt in 0..max_attempts {
+        if let Some(result) = f().await {
+            return Some(result);
+        }
+        if attempt < max_attempts - 1 {
+            tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+        }
+    }
+    None
+}
+
+pub async fn wait_for_condition<F, Fut>(
+    timeout_ms: u64,
+    poll_interval_ms: u64,
+    mut condition: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let start = std::time::Instant::now();
+    let timeout_duration = Duration::from_millis(timeout_ms);
+
+    loop {
+        if condition().await {
+            return true;
+        }
+        if start.elapsed() >= timeout_duration {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(poll_interval_ms)).await;
+    }
+}
+
 pub async fn run_client(state: SharedClientState) -> Result<()> {
     let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
 
@@ -113,7 +176,6 @@ pub async fn run_client(state: SharedClientState) -> Result<()> {
         s.server_addr
     };
 
-    // Register with server
     {
         let nickname = {
             let s = state.lock().await;
@@ -131,27 +193,23 @@ pub async fn run_client(state: SharedClientState) -> Result<()> {
 
     let tun_device = Arc::new(Mutex::new(None::<TunDevice>));
 
-    // Spawn NAT type detection (runs in background, updates state.nat_type)
     let socket_nat = socket.clone();
     let state_nat = state.clone();
     tokio::spawn(async move {
         detect_nat_type(&socket_nat, &state_nat).await;
     });
 
-    // Spawn heartbeat sender
     let socket_hb = socket.clone();
     let state_hb = state.clone();
     tokio::spawn(async move {
         heartbeat_sender(&socket_hb, &state_hb).await;
     });
 
-    // Spawn traffic calculator
     let state_tc = state.clone();
     tokio::spawn(async move {
         traffic_calculator(state_tc).await;
     });
 
-    // Spawn TUN reader
     let socket_tun = socket.clone();
     let state_tun = state.clone();
     let tun_device_reader = tun_device.clone();
@@ -159,7 +217,6 @@ pub async fn run_client(state: SharedClientState) -> Result<()> {
         tun_reader(&socket_tun, &state_tun, &tun_device_reader).await;
     });
 
-    // Main receive loop
     let mut buf = [0u8; MAX_PACKET_SIZE];
 
     loop {
@@ -229,249 +286,342 @@ async fn handle_client_packet(
 
     match (msg_type, payload) {
         (MsgType::RegisterAck, Payload::RegisterAck { virtual_ip, success, message }) => {
-            let mut s = state.lock().await;
-            if success {
-                s.virtual_ip = virtual_ip.clone();
-                s.status = ConnectionStatus::Connected;
-                s.add_log(&format!("Registered: {}", message));
-                
-                drop(s);
-                match TunDevice::create(&virtual_ip, "255.255.255.0").await {
-                    Ok(tun) => {
-                        let mut tun_lock = tun_device.lock().await;
-                        *tun_lock = Some(tun);
-                        let mut s = state.lock().await;
-                        s.tun_enabled = true;
-                        s.add_log(&format!("TUN device created: {}/24", virtual_ip));
-                    }
-                    Err(e) => {
-                        let mut s = state.lock().await;
-                        s.add_log(&format!("TUN creation failed: {} (need root/admin)", e));
-                        s.tun_enabled = false;
-                    }
-                }
-            } else {
-                s.status = ConnectionStatus::Error(message.clone());
-                s.add_log(&format!("Registration failed: {}", message));
-            }
+            handle_register_ack(socket, state, tun_device, virtual_ip, success, message).await
         }
         (MsgType::PeerList, Payload::PeerList { peers }) => {
-            let mut s = state.lock().await;
-            let my_vip = s.virtual_ip.clone();
-
-            let mut new_peers = HashMap::new();
-            for p in peers {
-                if p.virtual_ip == my_vip {
-                    continue;
-                }
-                let existing = s.peers.get(&p.virtual_ip);
-                let punched = existing.map(|e| e.punched).unwrap_or(false);
-                let public_addr = existing.and_then(|e| e.public_addr);
-                let latency_ms = existing.and_then(|e| e.latency_ms);
-
-                new_peers.insert(
-                    p.virtual_ip.clone(),
-                    RemotePeer {
-                        nickname: p.nickname,
-                        virtual_ip: p.virtual_ip,
-                        public_addr,
-                        punched,
-                        last_seen: std::time::Instant::now(),
-                        latency_ms,
-                    },
-                );
-            }
-            s.peers = new_peers;
-            s.add_log("Peer list updated");
+            handle_peer_list(socket, state, tun_device, peers).await
         }
         (MsgType::PunchNotify, Payload::PunchNotify { peer_nickname, peer_vip, peer_addr }) => {
-            let peer_socket_addr: SocketAddr = peer_addr.parse()?;
-
-            {
-                let mut s = state.lock().await;
-                s.add_log(&format!(
-                    "Punch notify: {} ({}) at {}",
-                    peer_nickname, peer_vip, peer_addr
-                ));
-
-                if let Some(peer) = s.peers.get_mut(&peer_vip) {
-                    peer.public_addr = Some(peer_socket_addr);
-                }
-            }
-
-            // Check NAT type before attempting punch
-            let nat_type = {
-                let s = state.lock().await;
-                s.nat_type.clone()
-            };
-
-            if nat_type == NatType::Symmetric {
-                // Symmetric NAT detected — skip punch, go directly to relay
-                let mut s = state.lock().await;
-                s.relay_mode.insert(peer_vip.clone(), true);
-                s.add_log(&format!(
-                    "Symmetric NAT (STUN-detected): {} will use relay mode",
-                    peer_nickname
-                ));
-                return Ok(());
-            }
-
-            let my_vip = {
-                let s = state.lock().await;
-                s.virtual_ip.clone()
-            };
-
-            // Attempt punch (NAT is Cone or Unknown — worth trying)
-            for i in 0..NAT_PUNCH_ATTEMPTS {
-                let punch_msg = encode_message(
-                    MsgType::Punch,
-                    &Payload::Punch {
-                        from_vip: my_vip.clone(),
-                    },
-                )?;
-                socket.send_to(&punch_msg, peer_socket_addr).await?;
-                {
-                    let mut s = state.lock().await;
-                    s.total_bytes_out += punch_msg.len() as u64;
-                    if i == 0 {
-                        s.punch_timestamps
-                            .insert(peer_vip.clone(), std::time::Instant::now());
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(NAT_PUNCH_INTERVAL_MS)).await;
-            }
-
-            tokio::time::sleep(Duration::from_secs(NAT_PUNCH_WAIT_SECS)).await;
-            {
-                let mut s = state.lock().await;
-                if let Some(peer) = s.peers.get(&peer_vip) {
-                    if !peer.punched {
-                        s.relay_mode.insert(peer_vip.clone(), true);
-                        s.add_log(&format!(
-                            "Punch timeout for {}, using relay mode",
-                            peer_nickname
-                        ));
-                    }
-                }
-            }
+            handle_punch_notify(socket, state, tun_device, peer_nickname, peer_vip, peer_addr).await
         }
         (MsgType::Punch, Payload::Punch { from_vip }) => {
-            let my_vip = {
-                let s = state.lock().await;
-                s.virtual_ip.clone()
-            };
-
-            let ack = encode_message(
-                MsgType::PunchAck,
-                &Payload::PunchAck {
-                    from_vip: my_vip,
-                },
-            )?;
-            socket.send_to(&ack, addr).await?;
-
-            let mut s = state.lock().await;
-            s.total_bytes_out += ack.len() as u64;
-
-            if let Some(peer) = s.peers.get_mut(&from_vip) {
-                peer.public_addr = Some(addr);
-                if !peer.punched {
-                    peer.punched = true;
-                    let nick = peer.nickname.clone();
-                    s.relay_mode.insert(from_vip.clone(), false);
-                    s.add_log(&format!("Punch from {} successful!", nick));
-                }
-            }
+            handle_punch(socket, state, tun_device, from_vip, addr).await
         }
         (MsgType::PunchAck, Payload::PunchAck { from_vip }) => {
-            let mut s = state.lock().await;
-            let latency = s.punch_timestamps.get(&from_vip).map(|ts| ts.elapsed().as_millis() as u64);
-            if let Some(peer) = s.peers.get_mut(&from_vip) {
-                peer.public_addr = Some(addr);
-                if !peer.punched {
-                    peer.punched = true;
-                    peer.latency_ms = latency;
-                    let nick = peer.nickname.clone();
-                    s.relay_mode.insert(from_vip.clone(), false);
-                    if let Some(lat) = latency {
-                        s.add_log(&format!("Punch to {} successful! Latency: {}ms", nick, lat));
-                    } else {
-                        s.add_log(&format!("Punch to {} successful!", nick));
-                    }
-                }
-            }
+            handle_punch_ack(socket, state, tun_device, from_vip, addr).await
         }
         (MsgType::Data, Payload::Data { from_vip, to_vip, data }) => {
-            let my_vip = {
-                let s = state.lock().await;
-                s.virtual_ip.clone()
-            };
-
-            if to_vip == my_vip {
-                let tun_lock = tun_device.lock().await;
-                if let Some(tun) = tun_lock.as_ref() {
-                    if let Err(e) = tun.write_packet(&data).await {
-                        let mut s = state.lock().await;
-                        s.add_log(&format!("TUN write error: {}", e));
-                    }
-                } else {
-                    let mut s = state.lock().await;
-                    s.add_log(&format!(
-                        "Data from {}: {} bytes (TUN not available)",
-                        from_vip,
-                        data.len()
-                    ));
-                }
-            }
+            handle_data(socket, state, tun_device, from_vip, to_vip, data).await
         }
-        (MsgType::HeartbeatAck, Payload::HeartbeatAck) => {}
+        (MsgType::HeartbeatAck, Payload::HeartbeatAck) => {
+            Ok(())
+        }
         (MsgType::NatDetectResult, Payload::NatDetectResult { observed_addr }) => {
-            // This is handled by detect_nat_type directly via its own recv loop,
-            // but if it arrives on the main socket, store it for reference
-            let mut s = state.lock().await;
-            s.add_log(&format!("NAT detect result (main): observed {}", observed_addr));
-            if s.primary_observed_addr.is_none() {
-                s.primary_observed_addr = Some(observed_addr);
-            }
+            handle_nat_detect_result(socket, state, tun_device, observed_addr).await
         }
         _ => {
+            handle_unknown_message(socket, state, tun_device, addr).await
+        }
+    }
+}
+
+async fn handle_register_ack(
+    _socket: &UdpSocket,
+    state: &SharedClientState,
+    tun_device: &Arc<Mutex<Option<TunDevice>>>,
+    virtual_ip: String,
+    success: bool,
+    message: String,
+) -> Result<()> {
+    let mut s = state.lock().await;
+    if success {
+        s.virtual_ip = virtual_ip.clone();
+        s.status = ConnectionStatus::Connected;
+        s.add_log(&format!("Registered: {}", message));
+        
+        drop(s);
+        match TunDevice::create(&virtual_ip, "255.255.255.0").await {
+            Ok(tun) => {
+                let mut tun_lock = tun_device.lock().await;
+                *tun_lock = Some(tun);
+                let mut s = state.lock().await;
+                s.tun_enabled = true;
+                s.add_log(&format!("TUN device created: {}/24", virtual_ip));
+            }
+            Err(e) => {
+                let mut s = state.lock().await;
+                s.add_log(&format!("TUN creation failed: {} (need root/admin)", e));
+                s.tun_enabled = false;
+            }
+        }
+    } else {
+        s.status = ConnectionStatus::Error(message.clone());
+        s.add_log(&format!("Registration failed: {}", message));
+    }
+    Ok(())
+}
+
+async fn handle_peer_list(
+    _socket: &UdpSocket,
+    state: &SharedClientState,
+    _tun_device: &Arc<Mutex<Option<TunDevice>>>,
+    peers: Vec<PeerInfo>,
+) -> Result<()> {
+    let mut s = state.lock().await;
+    let my_vip = s.virtual_ip.clone();
+
+    let mut new_peers = HashMap::new();
+    for p in peers {
+        if p.virtual_ip == my_vip {
+            continue;
+        }
+        let existing = s.peers.get(&p.virtual_ip);
+        let punched = existing.map(|e| e.punched).unwrap_or(false);
+        let public_addr = existing.and_then(|e| e.public_addr);
+        let latency_ms = existing.and_then(|e| e.latency_ms);
+
+        new_peers.insert(
+            p.virtual_ip.clone(),
+            RemotePeer {
+                nickname: p.nickname,
+                virtual_ip: p.virtual_ip,
+                public_addr,
+                punched,
+                last_seen: std::time::Instant::now(),
+                latency_ms,
+            },
+        );
+    }
+    s.peers = new_peers;
+    s.add_log("Peer list updated");
+    Ok(())
+}
+
+async fn handle_punch_notify(
+    socket: &UdpSocket,
+    state: &SharedClientState,
+    _tun_device: &Arc<Mutex<Option<TunDevice>>>,
+    peer_nickname: String,
+    peer_vip: String,
+    peer_addr: String,
+) -> Result<()> {
+    let peer_socket_addr: SocketAddr = peer_addr.parse()?;
+
+    {
+        let mut s = state.lock().await;
+        s.add_log(&format!(
+            "Punch notify: {} ({}) at {}",
+            peer_nickname, peer_vip, peer_addr
+        ));
+
+        if let Some(peer) = s.peers.get_mut(&peer_vip) {
+            peer.public_addr = Some(peer_socket_addr);
+        }
+    }
+
+    let nat_type = {
+        let s = state.lock().await;
+        s.nat_type.clone()
+    };
+
+    if nat_type == NatType::Symmetric {
+        let mut s = state.lock().await;
+        s.relay_mode.insert(peer_vip.clone(), true);
+        s.add_log(&format!(
+            "Symmetric NAT (STUN-detected): {} will use relay mode",
+            peer_nickname
+        ));
+        return Ok(());
+    }
+
+    let my_vip = {
+        let s = state.lock().await;
+        s.virtual_ip.clone()
+    };
+
+    perform_punch_attempts(socket, state, &my_vip, &peer_vip, peer_socket_addr).await;
+
+    tokio::time::sleep(Duration::from_secs(NAT_PUNCH_WAIT_SECS)).await;
+    
+    check_punch_success(state, &peer_vip, &peer_nickname).await;
+
+    Ok(())
+}
+
+async fn perform_punch_attempts(
+    socket: &UdpSocket,
+    state: &SharedClientState,
+    my_vip: &str,
+    peer_vip: &str,
+    peer_addr: SocketAddr,
+) {
+    for i in 0..NAT_PUNCH_ATTEMPTS {
+        let punch_msg = match encode_message(
+            MsgType::Punch,
+            &Payload::Punch {
+                from_vip: my_vip.to_string(),
+            },
+        ) {
+            Ok(msg) => msg,
+            Err(_) => continue,
+        };
+        
+        if socket.send_to(&punch_msg, peer_addr).await.is_ok() {
             let mut s = state.lock().await;
-            s.add_log(&format!("Unknown message from {}", addr));
+            s.total_bytes_out += punch_msg.len() as u64;
+            if i == 0 {
+                s.punch_timestamps
+                    .insert(peer_vip.to_string(), std::time::Instant::now());
+            }
+        }
+        
+        tokio::time::sleep(Duration::from_millis(NAT_PUNCH_INTERVAL_MS)).await;
+    }
+}
+
+async fn check_punch_success(
+    state: &SharedClientState,
+    peer_vip: &str,
+    peer_nickname: &str,
+) {
+    let mut s = state.lock().await;
+    if let Some(peer) = s.peers.get(peer_vip) {
+        if !peer.punched {
+            s.relay_mode.insert(peer_vip.to_string(), true);
+            s.add_log(&format!(
+                "Punch timeout for {}, using relay mode",
+                peer_nickname
+            ));
+        }
+    }
+}
+
+async fn handle_punch(
+    socket: &UdpSocket,
+    state: &SharedClientState,
+    _tun_device: &Arc<Mutex<Option<TunDevice>>>,
+    from_vip: String,
+    addr: SocketAddr,
+) -> Result<()> {
+    let my_vip = {
+        let s = state.lock().await;
+        s.virtual_ip.clone()
+    };
+
+    let ack = encode_message(
+        MsgType::PunchAck,
+        &Payload::PunchAck {
+            from_vip: my_vip,
+        },
+    )?;
+    socket.send_to(&ack, addr).await?;
+
+    let mut s = state.lock().await;
+    s.total_bytes_out += ack.len() as u64;
+
+    if let Some(peer) = s.peers.get_mut(&from_vip) {
+        peer.public_addr = Some(addr);
+        if !peer.punched {
+            peer.punched = true;
+            let nick = peer.nickname.clone();
+            s.relay_mode.insert(from_vip.clone(), false);
+            s.add_log(&format!("Punch from {} successful!", nick));
         }
     }
 
     Ok(())
 }
 
-/// STUN-like NAT type detection.
-///
-/// Sends NatDetect from two different local ports to the signaling server.
-/// The server echoes back the observed public address for each.
-/// If the observed addresses differ (different external port mapping),
-/// the NAT is Symmetric. If they match, it's a Cone-type NAT (punchable).
-///
-/// This is a proper two-phase STUN binding approach:
-/// 1. Send NatDetect from the main socket → server reports observed addr A
-/// 2. Send NatDetect from a secondary socket → server reports observed addr B
-/// 3. Compare A and B: same = Cone NAT, different = Symmetric NAT
-async fn detect_nat_type(primary_socket: &UdpSocket, state: &SharedClientState) {
-    // Wait for registration to complete (need VIP)
-    let (server_addr, vip) = loop {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+async fn handle_punch_ack(
+    _socket: &UdpSocket,
+    state: &SharedClientState,
+    _tun_device: &Arc<Mutex<Option<TunDevice>>>,
+    from_vip: String,
+    addr: SocketAddr,
+) -> Result<()> {
+    let mut s = state.lock().await;
+    let latency = s.punch_timestamps.get(&from_vip).map(|ts| ts.elapsed().as_millis() as u64);
+    if let Some(peer) = s.peers.get_mut(&from_vip) {
+        peer.public_addr = Some(addr);
+        if !peer.punched {
+            peer.punched = true;
+            peer.latency_ms = latency;
+            let nick = peer.nickname.clone();
+            s.relay_mode.insert(from_vip.clone(), false);
+            if let Some(lat) = latency {
+                s.add_log(&format!("Punch to {} successful! Latency: {}ms", nick, lat));
+            } else {
+                s.add_log(&format!("Punch to {} successful!", nick));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_data(
+    _socket: &UdpSocket,
+    state: &SharedClientState,
+    tun_device: &Arc<Mutex<Option<TunDevice>>>,
+    from_vip: String,
+    to_vip: String,
+    data: Vec<u8>,
+) -> Result<()> {
+    let my_vip = {
         let s = state.lock().await;
-        if !s.running {
-            return;
-        }
-        if !s.virtual_ip.is_empty() && s.status == ConnectionStatus::Connected {
-            break (s.server_addr, s.virtual_ip.clone());
-        }
+        s.virtual_ip.clone()
     };
+
+    if to_vip == my_vip {
+        let tun_lock = tun_device.lock().await;
+        if let Some(tun) = tun_lock.as_ref() {
+            if let Err(e) = tun.write_packet(&data).await {
+                let mut s = state.lock().await;
+                s.add_log(&format!("TUN write error: {}", e));
+            }
+        } else {
+            let mut s = state.lock().await;
+            s.add_log(&format!(
+                "Data from {}: {} bytes (TUN not available)",
+                from_vip,
+                data.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn handle_nat_detect_result(
+    _socket: &UdpSocket,
+    state: &SharedClientState,
+    _tun_device: &Arc<Mutex<Option<TunDevice>>>,
+    observed_addr: String,
+) -> Result<()> {
+    let mut s = state.lock().await;
+    s.add_log(&format!("NAT detect result (main): observed {}", observed_addr));
+    if s.primary_observed_addr.is_none() {
+        s.primary_observed_addr = Some(observed_addr);
+    }
+    Ok(())
+}
+
+async fn handle_unknown_message(
+    _socket: &UdpSocket,
+    state: &SharedClientState,
+    _tun_device: &Arc<Mutex<Option<TunDevice>>>,
+    addr: SocketAddr,
+) -> Result<()> {
+    let mut s = state.lock().await;
+    s.add_log(&format!("Unknown message from {}", addr));
+    Ok(())
+}
+
+pub struct NatDetectionResult {
+    pub nat_type: NatType,
+    pub primary_observed_addr: String,
+    pub secondary_observed_addr: String,
+}
+
+async fn detect_nat_type(primary_socket: &UdpSocket, state: &SharedClientState) {
+    let (server_addr, vip) = wait_for_registration(state).await;
+    if vip.is_empty() {
+        return;
+    }
 
     {
         let mut s = state.lock().await;
         s.add_log("Starting STUN-based NAT type detection...");
     }
 
-    // Phase 1: Send NatDetect from primary socket
     let detect_msg = match encode_message(
         MsgType::NatDetect,
         &Payload::NatDetect { vip: vip.clone() },
@@ -480,54 +630,7 @@ async fn detect_nat_type(primary_socket: &UdpSocket, state: &SharedClientState) 
         Err(_) => return,
     };
 
-    if primary_socket.send_to(&detect_msg, server_addr).await.is_err() {
-        return;
-    }
-
-    // Wait for NatDetectResult on primary socket
-    // The main recv loop might consume it, so we also check state
-    let primary_addr = {
-        let mut result = None;
-
-        // Try to receive directly, with timeout
-        for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            // Check if main loop already stored it
-            {
-                let s = state.lock().await;
-                if let Some(ref addr) = s.primary_observed_addr {
-                    result = Some(addr.clone());
-                    break;
-                }
-            }
-        }
-
-        // If not received via main loop, send again and try harder
-        if result.is_none() {
-            let _ = primary_socket.send_to(&detect_msg, server_addr).await;
-            match tokio::time::timeout(
-                Duration::from_millis(NAT_DETECT_TIMEOUT_MS),
-                async {
-                    loop {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        let s = state.lock().await;
-                        if let Some(ref addr) = s.primary_observed_addr {
-                            return Some(addr.clone());
-                        }
-                    }
-                },
-            )
-            .await
-            {
-                Ok(Some(addr)) => result = Some(addr),
-                _ => {}
-            }
-        }
-
-        result
-    };
-
-    let primary_addr = match primary_addr {
+    let primary_addr = match detect_primary_address(primary_socket, state, server_addr, &detect_msg).await {
         Some(addr) => addr,
         None => {
             let mut s = state.lock().await;
@@ -537,47 +640,7 @@ async fn detect_nat_type(primary_socket: &UdpSocket, state: &SharedClientState) 
         }
     };
 
-    // Phase 2: Send NatDetect from a SECONDARY socket (different local port)
-    let secondary_socket = match UdpSocket::bind("0.0.0.0:0").await {
-        Ok(s) => s,
-        Err(_) => {
-            let mut s = state.lock().await;
-            s.nat_type = NatType::Unknown;
-            s.add_log("NAT detection: failed to bind secondary socket");
-            return;
-        }
-    };
-
-    if secondary_socket.send_to(&detect_msg, server_addr).await.is_err() {
-        let mut s = state.lock().await;
-        s.nat_type = NatType::Unknown;
-        s.add_log("NAT detection: failed to send from secondary socket");
-        return;
-    }
-
-    // Receive NatDetectResult on secondary socket
-    let secondary_addr = {
-        let mut buf = [0u8; MAX_PACKET_SIZE];
-        match tokio::time::timeout(
-            Duration::from_millis(NAT_DETECT_TIMEOUT_MS),
-            secondary_socket.recv_from(&mut buf),
-        )
-        .await
-        {
-            Ok(Ok((len, _))) => {
-                if let Ok((MsgType::NatDetectResult, Payload::NatDetectResult { observed_addr })) =
-                    decode_message(&buf[..len])
-                {
-                    Some(observed_addr)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    };
-
-    let secondary_addr = match secondary_addr {
+    let secondary_addr = match detect_secondary_address(server_addr, &detect_msg).await {
         Some(addr) => addr,
         None => {
             let mut s = state.lock().await;
@@ -587,32 +650,13 @@ async fn detect_nat_type(primary_socket: &UdpSocket, state: &SharedClientState) 
         }
     };
 
-    // Phase 3: Compare observed addresses
-    // Parse to extract IP and port separately
-    let primary_parsed: Option<SocketAddr> = primary_addr.parse().ok();
-    let secondary_parsed: Option<SocketAddr> = secondary_addr.parse().ok();
-
-    let nat_type = match (primary_parsed, secondary_parsed) {
-        (Some(p), Some(s)) => {
-            if p.ip() != s.ip() {
-                // Different IPs — very unusual, treat as Symmetric
-                NatType::Symmetric
-            } else if p.port() == s.port() {
-                // Same IP, same port mapping → Cone NAT (punchable)
-                NatType::Cone
-            } else {
-                // Same IP, different port mapping → Symmetric NAT
-                NatType::Symmetric
-            }
-        }
-        _ => NatType::Unknown,
-    };
+    let result = analyze_nat_type(&primary_addr, &secondary_addr);
 
     {
         let mut s = state.lock().await;
         s.secondary_observed_addr = Some(secondary_addr.clone());
-        s.nat_type = nat_type.clone();
-        match &nat_type {
+        s.nat_type = result.nat_type.clone();
+        match &result.nat_type {
             NatType::Cone => {
                 s.add_log(&format!(
                     "NAT type: Cone (punchable) — primary={}, secondary={}",
@@ -629,6 +673,127 @@ async fn detect_nat_type(primary_socket: &UdpSocket, state: &SharedClientState) 
                 s.add_log("NAT type: Unknown (detection inconclusive)");
             }
         }
+    }
+}
+
+async fn wait_for_registration(state: &SharedClientState) -> (SocketAddr, String) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let s = state.lock().await;
+        if !s.running {
+            return (s.server_addr, String::new());
+        }
+        if !s.virtual_ip.is_empty() && s.status == ConnectionStatus::Connected {
+            return (s.server_addr, s.virtual_ip.clone());
+        }
+    }
+}
+
+async fn detect_primary_address(
+    socket: &UdpSocket,
+    state: &SharedClientState,
+    server_addr: SocketAddr,
+    detect_msg: &[u8],
+) -> Option<String> {
+    if socket.send_to(detect_msg, server_addr).await.is_err() {
+        return None;
+    }
+
+    let result = wait_for_primary_observed_addr(state).await;
+    if result.is_some() {
+        return result;
+    }
+
+    let _ = socket.send_to(detect_msg, server_addr).await;
+    wait_for_primary_observed_addr(state).await
+}
+
+async fn wait_for_primary_observed_addr(state: &SharedClientState) -> Option<String> {
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let s = state.lock().await;
+        if let Some(ref addr) = s.primary_observed_addr {
+            return Some(addr.clone());
+        }
+    }
+
+    match timeout(
+        Duration::from_millis(NAT_DETECT_TIMEOUT_MS),
+        async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let s = state.lock().await;
+                if let Some(ref addr) = s.primary_observed_addr {
+                    return Some(addr.clone());
+                }
+            }
+        },
+    )
+    .await
+    {
+        Ok(Some(addr)) => Some(addr),
+        _ => None,
+    }
+}
+
+async fn detect_secondary_address(
+    server_addr: SocketAddr,
+    detect_msg: &[u8],
+) -> Option<String> {
+    let secondary_socket = match UdpSocket::bind("0.0.0.0:0").await {
+        Ok(s) => Arc::new(s),
+        Err(_) => return None,
+    };
+
+    if secondary_socket.send_to(detect_msg, server_addr).await.is_err() {
+        return None;
+    }
+
+    receive_nat_detect_result(&secondary_socket).await
+}
+
+async fn receive_nat_detect_result(socket: &UdpSocket) -> Option<String> {
+    let mut buf = [0u8; MAX_PACKET_SIZE];
+    match timeout(
+        Duration::from_millis(NAT_DETECT_TIMEOUT_MS),
+        socket.recv_from(&mut buf),
+    )
+    .await
+    {
+        Ok(Ok((len, _))) => {
+            if let Ok((MsgType::NatDetectResult, Payload::NatDetectResult { observed_addr })) =
+                decode_message(&buf[..len])
+            {
+                Some(observed_addr)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn analyze_nat_type(primary_addr: &str, secondary_addr: &str) -> NatDetectionResult {
+    let primary_parsed: Option<SocketAddr> = primary_addr.parse().ok();
+    let secondary_parsed: Option<SocketAddr> = secondary_addr.parse().ok();
+
+    let nat_type = match (primary_parsed, secondary_parsed) {
+        (Some(p), Some(s)) => {
+            if p.ip() != s.ip() {
+                NatType::Symmetric
+            } else if p.port() == s.port() {
+                NatType::Cone
+            } else {
+                NatType::Symmetric
+            }
+        }
+        _ => NatType::Unknown,
+    };
+
+    NatDetectionResult {
+        nat_type,
+        primary_observed_addr: primary_addr.to_string(),
+        secondary_observed_addr: secondary_addr.to_string(),
     }
 }
 
@@ -653,7 +818,6 @@ async fn heartbeat_sender(socket: &UdpSocket, state: &SharedClientState) {
         }
 
         if let Ok(hb) = encode_heartbeat(&vip) {
-            // Rate-limit outgoing signaling (heartbeat) to 3KB/min
             if !signaling_limiter.try_consume(hb.len()) {
                 let mut s = state.lock().await;
                 s.add_log("Heartbeat skipped: signaling rate limit reached");
@@ -691,7 +855,6 @@ async fn tun_reader(
     state: &SharedClientState,
     tun_device: &Arc<Mutex<Option<TunDevice>>>,
 ) {
-    // Rate limiter only for relay traffic — P2P direct is unlimited
     let mut relay_rate_limiter = RateLimiter::new_relay();
 
     loop {
@@ -745,7 +908,6 @@ async fn tun_reader(
             s.virtual_ip.clone()
         };
 
-        // Use encode_data_message which handles fragmentation for oversized packets
         let data_msgs = match encode_data_message(&my_vip, &dst_vip, &packet) {
             Ok(msgs) => msgs,
             Err(_) => continue,
@@ -753,13 +915,11 @@ async fn tun_reader(
 
         for data_msg in data_msgs {
             if let Some(addr) = peer_addr {
-                // P2P direct — no rate limit, game data flows freely
                 if let Ok(_) = socket.send_to(&data_msg, addr).await {
                     let mut s = state.lock().await;
                     s.total_bytes_out += data_msg.len() as u64;
                 }
             } else if use_relay {
-                // Relay through server — rate limited per-peer (512KB/min relay budget)
                 if !relay_rate_limiter.try_consume(data_msg.len()) {
                     let mut s = state.lock().await;
                     s.relay_rate_limited = true;
