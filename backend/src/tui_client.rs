@@ -38,7 +38,6 @@ pub async fn run_client_tui(state: SharedClientState) -> Result<()> {
 
     let mut tick = interval(Duration::from_millis(200));
 
-    // Create a UDP socket for punch requests from TUI
     let punch_socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
 
     loop {
@@ -58,10 +57,10 @@ pub async fn run_client_tui(state: SharedClientState) -> Result<()> {
                 s.virtual_ip.clone(),
                 s.status.clone(),
                 s.sorted_peers().into_iter().cloned().collect::<Vec<_>>(),
-                s.logs.clone(),
-                s.traffic_per_min,
-                s.total_bytes_in,
-                s.total_bytes_out,
+                s.logs.logs().to_vec(),
+                s.traffic_per_min(),
+                s.total_bytes_in(),
+                s.total_bytes_out(),
                 s.selected_peer_idx,
                 s.tun_enabled,
                 s.relay_mode.clone(),
@@ -98,7 +97,6 @@ pub async fn run_client_tui(state: SharedClientState) -> Result<()> {
                             }
                         }
                         KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Enter => {
-                            // Punch selected peer
                             let (target_vip, server_addr, already_punched) = {
                                 let mut s = state.lock().await;
                                 let peers = s.sorted_peers();
@@ -128,13 +126,12 @@ pub async fn run_client_tui(state: SharedClientState) -> Result<()> {
                                     )?;
                                     punch_socket.send_to(&msg, server_addr).await?;
                                     let mut s = state.lock().await;
-                                    s.total_bytes_out += msg.len() as u64;
+                                    s.add_outgoing_bytes(msg.len());
                                     s.add_log(&format!("Punch request sent for {}", vip));
                                 }
                             }
                         }
                         KeyCode::Char('d') | KeyCode::Char('D') => {
-                            // Disconnect from selected punched peer
                             let mut s = state.lock().await;
                             let idx = s.selected_peer_idx;
                             let sorted: Vec<String> = s.sorted_peers().iter().map(|p| p.virtual_ip.clone()).collect();
@@ -162,19 +159,19 @@ pub async fn run_client_tui(state: SharedClientState) -> Result<()> {
 }
 
 type ClientSnapshot = (
-    String,                              // nickname
-    String,                              // virtual_ip
-    ConnectionStatus,                    // status
-    Vec<crate::client::RemotePeer>,      // peers
-    Vec<String>,                         // logs
-    f64,                                 // traffic_per_min
-    u64,                                 // bytes_in
-    u64,                                 // bytes_out
-    usize,                               // selected_peer_idx
-    bool,                                // tun_enabled
-    std::collections::HashMap<String, bool>, // relay_mode
-    bool,                                // rate_limited
-    u64,                                 // dropped_bytes
+    String,
+    String,
+    ConnectionStatus,
+    Vec<crate::client::RemotePeer>,
+    Vec<String>,
+    f64,
+    u64,
+    u64,
+    usize,
+    bool,
+    std::collections::HashMap<String, bool>,
+    bool,
+    u64,
 );
 
 fn draw_client_ui(f: &mut Frame, snapshot: &ClientSnapshot) {
@@ -189,11 +186,11 @@ fn draw_client_ui(f: &mut Frame, snapshot: &ClientSnapshot) {
         .direction(Direction::Vertical)
         .margin(1)
         .constraints([
-            Constraint::Length(3),  // Header
-            Constraint::Min(6),    // Peer list
-            Constraint::Length(6), // Connections
-            Constraint::Min(6),   // Logs
-            Constraint::Length(3), // Footer
+            Constraint::Length(3),
+            Constraint::Min(6),
+            Constraint::Length(6),
+            Constraint::Min(6),
+            Constraint::Length(3),
         ])
         .split(size);
 
